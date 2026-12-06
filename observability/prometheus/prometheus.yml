@@ -1,0 +1,51 @@
+global:
+  scrape_interval: 10s
+  evaluation_interval: 15s
+  external_labels:
+    environment: local
+    platform: autonomous-sre
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+scrape_configs:
+  # --- application services (RED + business + DB pool metrics) --------------
+  - job_name: api-gateway
+    static_configs: [{ targets: ["api-gateway:8000"] }]
+  - job_name: order-service
+    static_configs: [{ targets: ["order-service:8000"] }]
+  - job_name: payment-service
+    static_configs: [{ targets: ["payment-service:8000"] }]
+  - job_name: inventory-service
+    static_configs: [{ targets: ["inventory-service:8000"] }]
+  - job_name: traffic-generator          # only up while `make traffic` / profile traffic runs
+    static_configs: [{ targets: ["traffic-generator:8000"] }]
+  - job_name: incident-simulator         # only up with the simulator profile (make sim-up); ground-truth plane
+    static_configs: [{ targets: ["incident-simulator:8000"] }]
+
+  # --- database ---------------------------------------------------------------
+  - job_name: postgres
+    static_configs: [{ targets: ["postgres-exporter:9187"] }]
+
+  # --- infrastructure (container CPU / memory / network via the OTel Collector) ----
+  # Exported by otel-collector-docker since 2026-11-28 (was otel-collector:8889): `instance` keeps its former
+  # value so that every container series keeps exactly the same identity (agents, dashboards, captures).
+  - job_name: docker
+    static_configs: [{ targets: ["otel-collector-docker:8889"] }]
+    relabel_configs:
+      - target_label: instance
+        replacement: otel-collector:8889
+  - job_name: otel-collector
+    static_configs: [{ targets: ["otel-collector:8888"] }]
+  - job_name: otel-collector-docker
+    static_configs: [{ targets: ["otel-collector-docker:8888"] }]
+
+  # --- observability stack itself ------------------------------------------------
+  - job_name: prometheus
+    static_configs: [{ targets: ["localhost:9090"] }]
+  - job_name: tempo
+    static_configs: [{ targets: ["tempo:3200"] }]
+  - job_name: loki
+    static_configs: [{ targets: ["loki:3100"] }]
+  - job_name: grafana
+    static_configs: [{ targets: ["grafana:3000"] }]

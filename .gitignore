@@ -1,0 +1,50 @@
+# Secrets / local config (any depth).  The *.example templates hold no secret and stay versioned.
+.env
+.env.*
+*.env
+!.env.example
+*.local
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ecdsa*
+id_ed25519*
+*.kubeconfig
+
+# Evaluation data / ground truth / captures: private, transferred out of band (docs/cloud-transfer.md)
+eval-data/
+log-captures/
+window_labels.json
+
+# Transfer artefacts (bundles, archives, checksums)
+*.bundle
+transfer/
+autonomous-sre-*.tar*
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.venv/
+venv/
+
+# Test / coverage
+htmlcov/
+.coverage
+coverage.xml
+test-results/
+
+# Docker volumes (never in repo)
+data/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

@@ -1,0 +1,37 @@
+%% Telemetry pipeline
+flowchart LR
+    subgraph app["Each service (sre_common)"]
+        MW["Request middleware<br/>request_id · RED metrics · access log"]
+        OT["OpenTelemetry SDK<br/>FastAPI · httpx · asyncpg · redis"]
+        LG["structlog JSON → stdout<br/>timestamp · level · service · event<br/>request_id · trace_id · span_id"]
+        PM["prometheus_client /metrics<br/>http_* · db_* · events_* · business"]
+    end
+
+    DOCKER["Docker fluentd log driver<br/>(label: compose service)"]
+    SOCK["Docker socket"] --> DSP["docker-socket-proxy<br/>GET list · inspect · stats · events<br/>answers without Env / labels / commands"]
+
+    OT -->|OTLP gRPC :4317| COL
+    LG --> DOCKER -->|fluentforward receiver| COL
+    DSP -->|docker_stats receiver<br/>internal network docker-api| CDOCK
+
+    subgraph COL["otel-collector (logs + traces)"]
+        direction TB
+        P1["traces pipeline"]
+        P2["logs pipeline<br/>JSON merge (insert) · severity · trace_id<br/>service identity from the Docker label only"]
+    end
+
+    subgraph CDOCK["otel-collector-docker (container metrics)"]
+        P3["metrics pipeline"]
+    end
+
+    P1 -->|OTLP| TEMPO["Tempo<br/>TraceQL · metrics-generator"]
+    P2 -->|OTLP /otlp| LOKI["Loki<br/>labels: service_name, level<br/>metadata: event, request_id, trace_id"]
+    P3 -->|:8889| PROM["Prometheus<br/>scrape 10s · recording rules · alert rules"]
+    PM -->|scrape| PROM
+    PGX["postgres_exporter<br/>connections · stat_statements · locks"] --> PROM
+    TEMPO -->|service graph + span metrics| PROM
+
+    PROM --> GRAF["Grafana"]
+    LOKI --> GRAF
+    TEMPO --> GRAF
+    GRAF -.->|logs ↔ traces ↔ metrics correlation| GRAF

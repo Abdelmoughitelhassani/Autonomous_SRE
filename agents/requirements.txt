@@ -1,0 +1,15 @@
+# agent-orchestrator runtime dependencies (pinned; versions shared with the sandbox where they overlap).
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+pydantic==2.11.4
+pydantic-settings==2.9.1
+httpx==0.28.1
+structlog==25.3.0
+prometheus-client==0.21.1
+# Orchestration (LangGraph and the transitive packages that define its behaviour).
+langgraph==1.2.16
+langgraph-checkpoint==4.3.0
+langgraph-prebuilt==1.1.1
+langgraph-sdk==0.4.8
+langchain-core==1.6.12
+langsmith==0.14.11      # pulled in by langchain-core; tracing is force-disabled in sre_agents/__init__.py

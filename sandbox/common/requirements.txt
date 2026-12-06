@@ -1,0 +1,17 @@
+# Shared runtime dependencies for every sandbox service (pinned).
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+pydantic==2.11.4
+pydantic-settings==2.9.1
+asyncpg==0.30.0
+httpx==0.28.1
+redis==5.2.1
+structlog==25.3.0
+prometheus-client==0.21.1
+opentelemetry-api==1.33.1
+opentelemetry-sdk==1.33.1
+opentelemetry-exporter-otlp-proto-grpc==1.33.1
+opentelemetry-instrumentation-fastapi==0.54b1
+opentelemetry-instrumentation-httpx==0.54b1
+opentelemetry-instrumentation-asyncpg==0.54b1
+opentelemetry-instrumentation-redis==0.54b1

@@ -1,0 +1,430 @@
+{
+ "allowed_recording_rule": {
+  "query": "service:http_error_ratio:rate1m{service=\"order-service\"}",
+  "ast": {
+   "matchers": [
+    {
+     "name": "service",
+     "type": "=",
+     "value": "order-service"
+    },
+    {
+     "name": "__name__",
+     "type": "=",
+     "value": "service:http_error_ratio:rate1m"
+    }
+   ],
+   "name": "service:http_error_ratio:rate1m",
+   "offset": 0,
+   "startOrEnd": null,
+   "timestamp": null,
+   "type": "vectorSelector"
+  }
+ },
+ "allowed_histogram": {
+  "query": "histogram_quantile(0.95, sum by (le) (rate(db_query_duration_seconds_bucket{service=\"order-service\"}[1m])))",
+  "ast": {
+   "args": [
+    {
+     "type": "numberLiteral",
+     "val": "0.95"
+    },
+    {
+     "expr": {
+      "args": [
+       {
+        "matchers": [
+         {
+          "name": "service",
+          "type": "=",
+          "value": "order-service"
+         },
+         {
+          "name": "__name__",
+          "type": "=",
+          "value": "db_query_duration_seconds_bucket"
+         }
+        ],
+        "name": "db_query_duration_seconds_bucket",
+        "offset": 0,
+        "range": 60000,
+        "startOrEnd": null,
+        "timestamp": null,
+        "type": "matrixSelector"
+       }
+      ],
+      "func": {
+       "argTypes": [
+        "matrix"
+       ],
+       "name": "rate",
+       "returnType": "vector",
+       "variadic": 0
+      },
+      "type": "call"
+     },
+     "grouping": [
+      "le"
+     ],
+     "op": "sum",
+     "param": null,
+     "type": "aggregation",
+     "without": false
+    }
+   ],
+   "func": {
+    "argTypes": [
+     "scalar",
+     "vector"
+    ],
+    "name": "histogram_quantile",
+    "returnType": "vector",
+    "variadic": 0
+   },
+   "type": "call"
+  }
+ },
+ "allowed_binary": {
+  "query": "db_pool_connections{service=\"order-service\",state=\"in_use\"} / ignoring(state) db_pool_connections{service=\"order-service\",state=\"max\"}",
+  "ast": {
+   "bool": false,
+   "lhs": {
+    "matchers": [
+     {
+      "name": "service",
+      "type": "=",
+      "value": "order-service"
+     },
+     {
+      "name": "state",
+      "type": "=",
+      "value": "in_use"
+     },
+     {
+      "name": "__name__",
+      "type": "=",
+      "value": "db_pool_connections"
+     }
+    ],
+    "name": "db_pool_connections",
+    "offset": 0,
+    "startOrEnd": null,
+    "timestamp": null,
+    "type": "vectorSelector"
+   },
+   "matching": {
+    "card": "one-to-one",
+    "include": [],
+    "labels": [
+     "state"
+    ],
+    "on": false
+   },
+   "op": "/",
+   "rhs": {
+    "matchers": [
+     {
+      "name": "service",
+      "type": "=",
+      "value": "order-service"
+     },
+     {
+      "name": "state",
+      "type": "=",
+      "value": "max"
+     },
+     {
+      "name": "__name__",
+      "type": "=",
+      "value": "db_pool_connections"
+     }
+    ],
+    "name": "db_pool_connections",
+    "offset": 0,
+    "startOrEnd": null,
+    "timestamp": null,
+    "type": "vectorSelector"
+   },
+   "type": "binaryExpr"
+  }
+ },
+ "denied_metric": {
+  "query": "fault_injection_active",
+  "ast": {
+   "matchers": [
+    {
+     "name": "__name__",
+     "type": "=",
+     "value": "fault_injection_active"
+    }
+   ],
+   "name": "fault_injection_active",
+   "offset": 0,
+   "startOrEnd": null,
+   "timestamp": null,
+   "type": "vectorSelector"
+  }
+ },
+ "denied_name_regex": {
+  "query": "{__name__=~\"fault.*\"}",
+  "ast": {
+   "matchers": [
+    {
+     "name": "__name__",
+     "type": "=~",
+     "value": "fault.*"
+    }
+   ],
+   "name": "",
+   "offset": 0,
+   "startOrEnd": null,
+   "timestamp": null,
+   "type": "vectorSelector"
+  }
+ },
+ "denied_job_regex": {
+  "query": "up{job=~\"incident.*\"}",
+  "ast": {
+   "matchers": [
+    {
+     "name": "job",
+     "type": "=~",
+     "value": "incident.*"
+    },
+    {
+     "name": "__name__",
+     "type": "=",
+     "value": "up"
+    }
+   ],
+   "name": "up",
+   "offset": 0,
+   "startOrEnd": null,
+   "timestamp": null,
+   "type": "vectorSelector"
+  }
+ },
+ "denied_job_eq": {
+  "query": "up{job=\"incident-simulator\"}",
+  "ast": {
+   "matchers": [
+    {
+     "name": "job",
+     "type": "=",
+     "value": "incident-simulator"
+    },
+    {
+     "name": "__name__",
+     "type": "=",
+     "value": "up"
+    }
+   ],
+   "name": "up",
+   "offset": 0,
+   "startOrEnd": null,
+   "timestamp": null,
+   "type": "vectorSelector"
+  }
+ },
+ "denied_label_replace": {
+  "query": "label_replace(up{job=\"api-gateway\"}, \"job\", \"x\", \"\", \"\")",
+  "ast": {
+   "args": [
+    {
+     "matchers": [
+      {
+       "name": "job",
+       "type": "=",
+       "value": "api-gateway"
+      },
+      {
+       "name": "__name__",
+       "type": "=",
+       "value": "up"
+      }
+     ],
+     "name": "up",
+     "offset": 0,
+     "startOrEnd": null,
+     "timestamp": null,
+     "type": "vectorSelector"
+    },
+    {
+     "type": "stringLiteral",
+     "val": "job"
+    },
+    {
+     "type": "stringLiteral",
+     "val": "x"
+    },
+    {
+     "type": "stringLiteral",
+     "val": ""
+    },
+    {
+     "type": "stringLiteral",
+     "val": ""
+    }
+   ],
+   "func": {
+    "argTypes": [
+     "vector",
+     "string",
+     "string",
+     "string",
+     "string"
+    ],
+    "name": "label_replace",
+    "returnType": "vector",
+    "variadic": 0
+   },
+   "type": "call"
+  }
+ },
+ "denied_hidden_in_or": {
+  "query": "up{job=\"api-gateway\"} or incident_scenario_active",
+  "ast": {
+   "bool": false,
+   "lhs": {
+    "matchers": [
+     {
+      "name": "job",
+      "type": "=",
+      "value": "api-gateway"
+     },
+     {
+      "name": "__name__",
+      "type": "=",
+      "value": "up"
+     }
+    ],
+    "name": "up",
+    "offset": 0,
+    "startOrEnd": null,
+    "timestamp": null,
+    "type": "vectorSelector"
+   },
+   "matching": {
+    "card": "many-to-many",
+    "include": [],
+    "labels": [],
+    "on": false
+   },
+   "op": "or",
+   "rhs": {
+    "matchers": [
+     {
+      "name": "__name__",
+      "type": "=",
+      "value": "incident_scenario_active"
+     }
+    ],
+    "name": "incident_scenario_active",
+    "offset": 0,
+    "startOrEnd": null,
+    "timestamp": null,
+    "type": "vectorSelector"
+   },
+   "type": "binaryExpr"
+  }
+ },
+ "denied_subquery": {
+  "query": "max_over_time(fault_injection_active[5m:30s])",
+  "ast": {
+   "args": [
+    {
+     "expr": {
+      "matchers": [
+       {
+        "name": "__name__",
+        "type": "=",
+        "value": "fault_injection_active"
+       }
+      ],
+      "name": "fault_injection_active",
+      "offset": 0,
+      "startOrEnd": null,
+      "timestamp": null,
+      "type": "vectorSelector"
+     },
+     "offset": 0,
+     "range": 300000,
+     "startOrEnd": null,
+     "step": 30000,
+     "timestamp": null,
+     "type": "subquery"
+    }
+   ],
+   "func": {
+    "argTypes": [
+     "matrix"
+    ],
+    "name": "max_over_time",
+    "returnType": "vector",
+    "variadic": 0
+   },
+   "type": "call"
+  }
+ },
+ "denied_service_eq": {
+  "query": "http_requests_total{service=\"incident-simulator\"}",
+  "ast": {
+   "matchers": [
+    {
+     "name": "service",
+     "type": "=",
+     "value": "incident-simulator"
+    },
+    {
+     "name": "__name__",
+     "type": "=",
+     "value": "http_requests_total"
+    }
+   ],
+   "name": "http_requests_total",
+   "offset": 0,
+   "startOrEnd": null,
+   "timestamp": null,
+   "type": "vectorSelector"
+  }
+ },
+ "allowed_offset": {
+  "query": "service:http_requests:rate1m{service=\"api-gateway\"} offset 10m",
+  "ast": {
+   "matchers": [
+    {
+     "name": "service",
+     "type": "=",
+     "value": "api-gateway"
+    },
+    {
+     "name": "__name__",
+     "type": "=",
+     "value": "service:http_requests:rate1m"
+    }
+   ],
+   "name": "service:http_requests:rate1m",
+   "offset": 600000,
+   "startOrEnd": null,
+   "timestamp": null,
+   "type": "vectorSelector"
+  }
+ },
+ "denied_unknown_metric": {
+  "query": "node_cpu_seconds_total",
+  "ast": {
+   "matchers": [
+    {
+     "name": "__name__",
+     "type": "=",
+     "value": "node_cpu_seconds_total"
+    }
+   ],
+   "name": "node_cpu_seconds_total",
+   "offset": 0,
+   "startOrEnd": null,
+   "timestamp": null,
+   "type": "vectorSelector"
+  }
+ }
+}

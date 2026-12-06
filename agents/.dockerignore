@@ -1,0 +1,29 @@
+README.md
+docs/
+
+# Secrets: never in an image (.env at any depth).  .env.example (no secret) is COPY'd by the test target.
+**/.env
+**/.env.*
+!.env.example
+**/*.env
+**/*.env.template
+**/*.local
+**/*.pem
+**/*.key
+
+# Evaluation data / ground truth (captures, window labels, simulator timelines): mounted at run
+# time by the evaluator only (compose profile "eval"), never baked into an image.
+eval-data/
+**/eval-data
+**/log-captures
+**/window_labels.json
+# Campaign drivers talk to the simulator (operator tools, not part of any image)
+scripts/
+
+# Python caches
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+.ruff_cache/
+.venv/
+venv/

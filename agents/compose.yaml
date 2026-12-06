@@ -1,0 +1,97 @@
+# =============================================================================
+# Autonomous SRE - agent orchestrator (Phase 3, increment 1)
+#
+# A separate Compose project: it never touches the sandbox's services.  It joins
+# the sandbox network `sre-net` (created by the main docker-compose.yml) only to
+# reach Prometheus.  Its configuration comes from agents/.env, never from the
+# root .env (which holds INTERNAL_ADMIN_TOKEN, the simulator/fault-hook token).
+#
+#   docker compose up -d                                  # sandbox first (repo root)
+#   docker compose -f agents/compose.yaml up -d --build   # orchestrator -> http://localhost:8095
+#   docker compose -f agents/compose.yaml --profile test run --rm agent-tests             # all tests
+#   docker compose -f agents/compose.yaml down
+# =============================================================================
+name: autonomous-sre-agents
+
+services:
+  agent-orchestrator:
+    build: { context: ., target: runtime }
+    image: autonomous-sre/agent-orchestrator:0.1.0
+    container_name: agent-orchestrator
+    restart: unless-stopped
+    env_file:
+      - path: .env          # agents/.env: LLM settings, API token, budgets
+        required: false
+    environment:
+      SERVICE_NAME: agent-orchestrator
+      HTTP_PORT: "8000"
+      DATA_DIR: /data
+      PROMETHEUS_URL: http://prometheus:9090
+    ports: ["127.0.0.1:${ORCHESTRATOR_PORT:-8095}:8000"]   # localhost only
+    volumes: [agent-data:/data]
+    networks: [sre-net]
+    # Least privilege: no Docker socket, read-only root filesystem, no capabilities.
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits: { memory: 256M }
+    # Same driver as the sandbox (docker-compose.yml x-logging): pushed to the collector's forward receiver,
+    # which needs no access to /var/lib/docker (docs/cloud-security.md R2).
+    logging:
+      driver: fluentd
+      options:
+        fluentd-address: "127.0.0.1:24224"
+        fluentd-async: "true"
+        fluentd-sub-second-precision: "true"
+        labels: "com.docker.compose.service"
+        cache-max-size: "20m"
+        cache-max-file: "3"
+
+  agent-tests:
+    build: { context: ., target: test }
+    image: autonomous-sre/agent-orchestrator-tests:0.1.0
+    profiles: [test]
+    environment:
+      PROMETHEUS_URL: http://prometheus:9090
+      ORCHESTRATOR_URL: http://agent-orchestrator:8000
+      AGENT_TEST_API_TOKEN: ${ORCHESTRATOR_API_TOKEN:-}   # for the live API tests; never an LLM key
+    networks: [sre-net]
+    command: ["pytest", "-q"]
+
+  # Opt-in tests against the real LLM provider: the ONLY test service that receives agents/.env (the key).
+  agent-live-tests:
+    build: { context: ., target: test }
+    image: autonomous-sre/agent-orchestrator-tests:0.1.0
+    profiles: [live]
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      LLM_LIVE_TESTS: "1"
+    command: ["pytest", "-q", "-rA", "tests/live"]
+
+  # Evaluation harness (separate from the investigation service).  The only component allowed to read
+  # the ground truth: SIM_TOKEN (the simulator/operator token) is passed explicitly by the operator, e.g.
+  #   SIM_TOKEN=... docker compose -f agents/compose.yaml --profile eval run --rm agent-evaluator compare --dataset ...
+  # It never receives agents/.env (no LLM key) and only runs offline / recorded LLMs.
+  agent-evaluator:
+    build: { context: ., target: test }
+    image: autonomous-sre/agent-orchestrator-tests:0.1.0
+    profiles: [eval]
+    environment:
+      SIMULATOR_URL: http://incident-simulator:8000
+      SIM_TOKEN: ${SIM_TOKEN:-}
+    volumes: ["./eval-data:/app/eval-data"]
+    networks: [sre-net]
+    entrypoint: ["python", "-m", "sre_eval.cli", "--data-dir", "/app/eval-data"]
+
+networks:
+  sre-net:
+    external: true
+    name: sre-net
+
+volumes:
+  agent-data:

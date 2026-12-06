@@ -1,0 +1,37 @@
+%% Checkout request flow (one trace_id end to end)
+sequenceDiagram
+    autonumber
+    participant U as Client / traffic-generator
+    participant GW as api-gateway
+    participant ORD as order-service
+    participant INV as inventory-service
+    participant PAY as payment-service
+    participant PSP as synthetic-psp
+    participant PG as PostgreSQL
+    participant RD as Redis Streams
+
+    U->>GW: POST /api/v1/orders (Idempotency-Key, X-Request-ID)
+    GW->>ORD: POST /orders (traceparent, X-Request-ID)
+    ORD->>PG: SELECT customer
+    ORD->>INV: POST /reservations {order_id, items}
+    INV->>PG: SELECT products FOR UPDATE · INSERT reservation · UPDATE stock_reserved
+    INV-->>ORD: 201 reservation (unit prices, total)
+    ORD->>PG: INSERT order (PENDING_PAYMENT) + items + event
+    ORD->>PAY: POST /payments (Idempotency-Key = order:<id>)
+    PAY->>PG: INSERT payment (PENDING)
+    PAY->>PSP: authorize (log-normal latency, ~4% declines, rare timeouts)
+    PSP-->>PAY: approved | declined | timeout
+    PAY->>PG: INSERT attempt · UPDATE payment (CAPTURED | DECLINED | FAILED)
+    PAY-->>ORD: 201 payment
+    alt payment CAPTURED
+        ORD->>PG: UPDATE order CONFIRMED / PAID
+        ORD->>RD: XADD order.confirmed (trace context)
+    else DECLINED / FAILED
+        ORD->>PG: UPDATE order PAYMENT_FAILED
+        ORD->>RD: XADD order.payment_failed
+    end
+    ORD-->>GW: 201 order
+    GW-->>U: 201 order (X-Request-ID)
+    RD-->>INV: XREADGROUP (consumer group inventory-service)
+    INV->>PG: reservation COMMITTED (stock_on_hand -= qty) or RELEASED
+    INV->>RD: XACK

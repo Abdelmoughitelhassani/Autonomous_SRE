@@ -1,0 +1,50 @@
+%% System Under Observation - Phase 1 architecture
+flowchart TB
+    subgraph clients["Traffic"]
+        TG["traffic-generator<br/>(virtual users, scenarios)"]
+        Human["Developer / future agents"]
+    end
+
+    subgraph suo["System Under Observation (docker compose)"]
+        GW["api-gateway<br/>FastAPI BFF · :8080"]
+        subgraph services["Domain services"]
+            ORD["order-service<br/>customers · orders · checkout saga"]
+            PAY["payment-service<br/>payments · synthetic PSP"]
+            INV["inventory-service<br/>catalogue · stock · reservations"]
+        end
+        PG[("PostgreSQL 16<br/>schemas: orders · payments · inventory")]
+        RD[("Redis 7<br/>stream orders.events")]
+        PSP{{"synthetic-psp<br/>(simulated external provider)"}}
+    end
+
+    subgraph obs["Observability plane"]
+        OTEL["OpenTelemetry Collectors<br/>otel-collector: traces · logs<br/>otel-collector-docker: docker stats"]
+        PROM["Prometheus<br/>metrics · rules · alerts"]
+        LOKI["Loki<br/>logs"]
+        TEMPO["Tempo<br/>traces · service graph"]
+        PGX["postgres_exporter"]
+        GRAF["Grafana<br/>7 dashboards"]
+    end
+
+    TG -->|HTTP| GW
+    Human -->|HTTP| GW
+    GW -->|reserve / orders| ORD
+    GW -->|catalogue| INV
+    GW -->|read payments| PAY
+    ORD -->|POST /reservations| INV
+    ORD -->|POST /payments| PAY
+    PAY -->|authorize| PSP
+    ORD -->|order.confirmed<br/>order.cancelled<br/>order.payment_failed| RD
+    RD -->|consumer group| INV
+    ORD --- PG
+    PAY --- PG
+    INV --- PG
+
+    GW & ORD & PAY & INV -.->|OTLP traces| OTEL
+    GW & ORD & PAY & INV -.->|/metrics scrape| PROM
+    PG -.-> PGX -.-> PROM
+    OTEL -.->|docker fluentd driver logs| LOKI
+    OTEL -.-> TEMPO
+    OTEL -.->|container metrics| PROM
+    TEMPO -.->|service graph + span metrics<br/>remote_write| PROM
+    PROM & LOKI & TEMPO --> GRAF

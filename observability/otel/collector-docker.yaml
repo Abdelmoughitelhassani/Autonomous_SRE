@@ -1,0 +1,66 @@
+# OpenTelemetry Collector "otel-collector-docker" - container metrics ONLY.
+#
+#   docker-socket-proxy (read-only, projected API) --docker_stats--> this collector
+#   --prometheus exporter :8889--> Prometheus (job "docker")
+#
+# Why a second collector (2026-11-28, docs/cloud-security.md): the docker_stats receiver fails the whole
+# collector at start-up when the Docker API is unreachable.  In a single collector a proxy outage at boot also
+# stopped logs (fluentforward) and traces (OTLP).  Here only the container metrics wait for the proxy; the main
+# collector (otel-collector: logs + traces) no longer depends on it and is no longer on the docker-api network.
+#
+# Same image, same user (10001), no capabilities, no Docker socket, no published port.
+
+receivers:
+  docker_stats:
+    endpoint: tcp://docker-socket-proxy:2375
+    api_version: "1.44"
+    collection_interval: 20s
+    timeout: 18s
+    metrics:
+      container.restarts: { enabled: true }
+      container.uptime: { enabled: true }
+      container.cpu.throttling_data.throttled_periods: { enabled: true }
+      container.pids.count: { enabled: true }
+      container.network.io.usage.rx_dropped: { enabled: false }
+      container.network.io.usage.tx_dropped: { enabled: false }
+      container.network.io.usage.rx_errors: { enabled: false }
+      container.network.io.usage.tx_errors: { enabled: false }
+
+processors:
+  memory_limiter:
+    check_interval: 2s
+    limit_mib: 90
+    spike_limit_mib: 20
+  batch:
+    timeout: 2s
+    send_batch_size: 512
+
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    namespace: ""
+    resource_to_telemetry_conversion:
+      enabled: true
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      level: normal
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    metrics:
+      receivers: [docker_stats]
+      processors: [memory_limiter, batch]
+      exporters: [prometheus]

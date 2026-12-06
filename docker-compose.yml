@@ -1,0 +1,535 @@
+# =============================================================================
+# Autonomous SRE - System Under Observation (Phase 1) + Incident Simulator (Phase 2)
+#
+#   docker compose up -d                 -> platform + observability stack
+#   docker compose run --rm seeder       -> synthetic dataset      (make seed)
+#   docker compose run --rm traffic      -> synthetic traffic      (make traffic)
+#   docker compose --profile traffic up  -> continuous background traffic
+#   docker compose --profile simulator up -> incident simulator (needs INTERNAL_ADMIN_ENABLED=true; make sim-up)
+#
+# Memory budget (limits below): ~2.7 GB total, sized for a 16 GB laptop with
+# 8 GB allocated to Docker Desktop.
+#
+# Network exposure (docs/cloud-security.md): every published port is bound to
+# 127.0.0.1 - reachable from this machine (or through an SSH tunnel), never from
+# the network.  On Linux, Docker's iptables rules bypass ufw, so the bind address
+# IS the protection.  PostgreSQL, Redis and the collector's self-metrics are not
+# published at all (use `docker compose exec`).  Containers keep talking to each
+# other on sre-net by their DNS names.  Required secrets (GRAFANA_ADMIN_PASSWORD,
+# REDIS_PASSWORD) make `docker compose` fail fast when they are missing.
+# =============================================================================
+name: autonomous-sre
+
+# Every container logs to the docker "fluentd" driver: the Docker daemon pushes each line, with the compose
+# service name (labels), to the collector's forward receiver on 127.0.0.1:24224.  The collector therefore
+# needs no access to /var/lib/docker (whose config.v2.json files hold every container's environment, i.e.
+# its secrets - docs/cloud-security.md R2).  async: containers start even when the collector is down (lines
+# are buffered by the daemon and retried).  `docker logs` keeps working through the daemon's local cache
+# (dual logging), capped like the former json-file files (20 MB x 3).
+x-logging: &logging
+  driver: fluentd
+  options:
+    fluentd-address: "127.0.0.1:24224"
+    fluentd-async: "true"
+    fluentd-sub-second-precision: "true"
+    labels: "com.docker.compose.service"
+    cache-max-size: "20m"
+    cache-max-file: "3"
+
+x-python-service: &python-service
+  restart: unless-stopped
+  networks: [sre-net]
+  logging: *logging
+  healthcheck:
+    test: ["CMD", "python", "/app/common/healthcheck.py"]
+    interval: 10s
+    timeout: 5s
+    retries: 5
+    start_period: 20s
+  deploy:
+    resources:
+      limits: { memory: 256M }
+
+x-service-env: &service-env
+  ENVIRONMENT: local
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  HTTP_PORT: "8000"
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_NAME: ${POSTGRES_DB}
+  DB_POOL_MIN: "2"
+  DB_POOL_MAX: "10"
+  REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env (letters and digits only)}@redis:6379/0
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+  OTEL_SEMCONV_STABILITY_OPT_IN: http   # stable HTTP semantic conventions (http.route, http.response.status_code)
+  INTERNAL_ADMIN_ENABLED: ${INTERNAL_ADMIN_ENABLED:-false}
+  INTERNAL_ADMIN_TOKEN: ${INTERNAL_ADMIN_TOKEN:-}
+
+services:
+  # ---------------------------------------------------------------------------
+  # Data layer
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    restart: unless-stopped
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      ORDERS_DB_PASSWORD: ${ORDERS_DB_PASSWORD}
+      PAYMENTS_DB_PASSWORD: ${PAYMENTS_DB_PASSWORD}
+      INVENTORY_DB_PASSWORD: ${INVENTORY_DB_PASSWORD}
+      READONLY_DB_PASSWORD: ${READONLY_DB_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./sandbox/db/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./sandbox/db/init:/docker-entrypoint-initdb.d:ro
+    # Not published: services reach it as postgres:5432 on sre-net.
+    # Host access: docker compose exec postgres psql -U <user> -d <db>
+    networks: [sre-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits: { memory: 512M }
+    logging: *logging
+
+  redis:
+    logging: *logging
+    image: redis:7-alpine
+    container_name: redis
+    restart: unless-stopped
+    # requirepass from the environment ($$ = expanded by the container's shell, not by compose).
+    command: ["sh", "-c", "exec redis-server --save 60 1000 --appendonly no --maxmemory 128mb --maxmemory-policy noeviction --requirepass \"$$REDIS_PASSWORD\""]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env (letters and digits only)}
+    volumes: [redis-data:/data]
+    # Not published: services reach it as redis:6379 on sre-net (password required).
+    # Host access: docker compose exec redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli'
+    networks: [sre-net]
+    healthcheck:
+      # Without the password redis-cli prints a NOAUTH error but exits 0: require the PONG.
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits: { memory: 192M }
+
+  db-migrate:
+    logging: *logging
+    build: { context: ., dockerfile: sandbox/Dockerfile, args: { SERVICE_PATH: sandbox/db } }
+    image: autonomous-sre/db-migrate:${SERVICE_VERSION:-1.0.0}
+    container_name: db-migrate
+    command: ["python", "migrate.py"]
+    environment:
+      DB_HOST: postgres
+      DB_NAME: ${POSTGRES_DB}
+      DB_USER: ${POSTGRES_USER}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [sre-net]
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # Application services
+  # ---------------------------------------------------------------------------
+  inventory-service:
+    <<: *python-service
+    build: { context: ., dockerfile: sandbox/Dockerfile, args: { SERVICE_PATH: sandbox/inventory_service } }
+    image: autonomous-sre/inventory-service:${SERVICE_VERSION:-1.0.0}
+    container_name: inventory-service
+    command: ["python", "-m", "app.main"]
+    environment:
+      <<: *service-env
+      SERVICE_NAME: inventory-service
+      DB_USER: inventory_svc
+      DB_PASSWORD: ${INVENTORY_DB_PASSWORD}
+      DB_SCHEMA: inventory
+    ports: ["127.0.0.1:${INVENTORY_PORT:-8003}:8000"]   # loopback only: /internal/faults lives here
+    depends_on:
+      db-migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  payment-service:
+    <<: *python-service
+    build: { context: ., dockerfile: sandbox/Dockerfile, args: { SERVICE_PATH: sandbox/payment_service } }
+    image: autonomous-sre/payment-service:${SERVICE_VERSION:-1.0.0}
+    container_name: payment-service
+    command: ["python", "-m", "app.main"]
+    environment:
+      <<: *service-env
+      SERVICE_NAME: payment-service
+      DB_USER: payments_svc
+      DB_PASSWORD: ${PAYMENTS_DB_PASSWORD}
+      DB_SCHEMA: payments
+    ports: ["127.0.0.1:${PAYMENT_PORT:-8002}:8000"]   # loopback only: /internal/faults lives here
+    depends_on:
+      db-migrate: { condition: service_completed_successfully }
+
+  order-service:
+    <<: *python-service
+    build: { context: ., dockerfile: sandbox/Dockerfile, args: { SERVICE_PATH: sandbox/order_service } }
+    image: autonomous-sre/order-service:${SERVICE_VERSION:-1.0.0}
+    container_name: order-service
+    command: ["python", "-m", "app.main"]
+    environment:
+      <<: *service-env
+      SERVICE_NAME: order-service
+      DB_USER: orders_svc
+      DB_PASSWORD: ${ORDERS_DB_PASSWORD}
+      DB_SCHEMA: orders
+      INVENTORY_SERVICE_URL: http://inventory-service:8000
+      PAYMENT_SERVICE_URL: http://payment-service:8000
+    ports: ["127.0.0.1:${ORDER_PORT:-8001}:8000"]   # loopback only: /internal/faults lives here
+    depends_on:
+      db-migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      inventory-service: { condition: service_healthy }
+      payment-service: { condition: service_healthy }
+
+  api-gateway:
+    <<: *python-service
+    build: { context: ., dockerfile: sandbox/Dockerfile, args: { SERVICE_PATH: sandbox/api_gateway } }
+    image: autonomous-sre/api-gateway:${SERVICE_VERSION:-1.0.0}
+    container_name: api-gateway
+    command: ["python", "-m", "app.main"]
+    environment:
+      <<: *service-env
+      SERVICE_NAME: api-gateway
+      ORDER_SERVICE_URL: http://order-service:8000
+      INVENTORY_SERVICE_URL: http://inventory-service:8000
+      PAYMENT_SERVICE_URL: http://payment-service:8000
+    ports: ["127.0.0.1:${GATEWAY_PORT:-8080}:8000"]   # loopback only (SSH tunnel from another machine)
+    depends_on:
+      order-service: { condition: service_healthy }
+
+  # ---------------------------------------------------------------------------
+  # Tooling (profiles: never started by a plain `docker compose up`)
+  # ---------------------------------------------------------------------------
+  seeder:
+    logging: *logging
+    build: { context: ., dockerfile: sandbox/Dockerfile, args: { SERVICE_PATH: sandbox/seed, REQUIREMENTS_FILE: sandbox/seed/requirements.txt } }
+    image: autonomous-sre/seeder:${SERVICE_VERSION:-1.0.0}
+    profiles: [tools]
+    command: ["python", "seed.py"]
+    environment:
+      DB_HOST: postgres
+      DB_NAME: ${POSTGRES_DB}
+      DB_USER: ${POSTGRES_USER}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      SEED: ${SEED:-42}
+      SEED_CUSTOMERS: ${SEED_CUSTOMERS:-5000}
+      SEED_PRODUCTS: ${SEED_PRODUCTS:-3000}
+      SEED_ORDERS: ${SEED_ORDERS:-20000}
+      SEED_HISTORY_DAYS: ${SEED_HISTORY_DAYS:-90}
+    depends_on:
+      db-migrate: { condition: service_completed_successfully }
+    networks: [sre-net]
+
+  traffic:
+    logging: *logging
+    build: { context: ., dockerfile: sandbox/Dockerfile, args: { SERVICE_PATH: sandbox/traffic } }
+    image: autonomous-sre/traffic:${SERVICE_VERSION:-1.0.0}
+    container_name: traffic-generator
+    profiles: [traffic]
+    command: ["python", "traffic_generator.py", "--rps", "${TRAFFIC_RPS:-6}", "--duration", "0", "--scenario", "daily"]
+    environment:
+      GATEWAY_URL: http://api-gateway:8000
+      TRAFFIC_MAX_CONCURRENCY: ${TRAFFIC_MAX_CONCURRENCY:-60}
+      HTTP_PORT: "8000"
+      SERVICE_NAME: traffic-generator
+      OTEL_ENABLED: "false"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      INTERNAL_ADMIN_ENABLED: ${INTERNAL_ADMIN_ENABLED:-false}   # load-control endpoint (traffic_spike scenario)
+      INTERNAL_ADMIN_TOKEN: ${INTERNAL_ADMIN_TOKEN:-}
+    ports: ["127.0.0.1:8090:8000"]   # loopback only: /control (load control) lives here
+    depends_on:
+      api-gateway: { condition: service_healthy }
+    networks: [sre-net]
+    deploy:
+      resources:
+        limits: { memory: 256M }
+
+  # Incident Simulator (Phase 2): injects allowlisted, reversible faults through the
+  # services' token-protected /internal/faults endpoints.  Off unless the profile is
+  # given, reachable from localhost only, and useless unless the services run with
+  # INTERNAL_ADMIN_ENABLED=true (make sim-up does both).
+  incident-simulator:
+    <<: *python-service
+    build: { context: ., dockerfile: sandbox/Dockerfile, args: { SERVICE_PATH: sandbox/simulator } }
+    image: autonomous-sre/incident-simulator:${SERVICE_VERSION:-1.0.0}
+    container_name: incident-simulator
+    profiles: [simulator]
+    command: ["python", "-m", "app.main"]
+    environment:
+      SERVICE_NAME: incident-simulator
+      ENVIRONMENT: local
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      HTTP_PORT: "8000"
+      OTEL_ENABLED: "false"
+      INTERNAL_ADMIN_TOKEN: ${INTERNAL_ADMIN_TOKEN:-}
+    ports: ["127.0.0.1:${SIMULATOR_PORT:-8085}:8000"]
+    depends_on:
+      api-gateway: { condition: service_healthy }
+
+  tests:
+    logging: *logging
+    build: { context: ., dockerfile: sandbox/Dockerfile, args: { SERVICE_PATH: ., REQUIREMENTS_FILE: tests/requirements.txt } }
+    image: autonomous-sre/tests:${SERVICE_VERSION:-1.0.0}
+    profiles: [tools]
+    command: ["pytest", "-q", "tests/unit"]
+    environment:
+      GATEWAY_URL: http://api-gateway:8000
+      ORDER_URL: http://order-service:8000
+      PAYMENT_URL: http://payment-service:8000
+      INVENTORY_URL: http://inventory-service:8000
+      PROMETHEUS_URL: http://prometheus:9090
+      LOKI_URL: http://loki:3100
+      TEMPO_URL: http://tempo:3200
+      GRAFANA_URL: http://grafana:3000
+      GRAFANA_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GRAFANA_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      DATABASE_URL: postgresql://sre_readonly:${READONLY_DB_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env (letters and digits only)}@redis:6379/0
+      SIMULATOR_URL: http://incident-simulator:8000
+      TRAFFIC_URL: http://traffic-generator:8000
+      SIM_TOKEN: ${INTERNAL_ADMIN_TOKEN:-}   # not INTERNAL_ADMIN_TOKEN: it would override the unit tests' settings
+    networks: [sre-net]
+
+  # ---------------------------------------------------------------------------
+  # Observability plane
+  # ---------------------------------------------------------------------------
+  otel-collector:
+    logging: *logging
+    image: otel/opentelemetry-collector-contrib:0.128.0
+    container_name: otel-collector
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/config.yaml"]
+    # Logs + traces only.  No Docker access at all (docs/cloud-security.md R1/R2): logs arrive on the forward
+    # receiver; container metrics are collected by otel-collector-docker, so a docker-socket-proxy outage
+    # (e.g. at boot) can no longer stop logs and traces, and this collector - the one with published,
+    # unauthenticated receivers - cannot reach the proxy.  Image user (10001), no capabilities, no privilege
+    # escalation, read-only root filesystem.  (The former filelog checkpoints volume otel-state is no
+    # longer mounted; it is kept, never deleted automatically.)  No healthcheck: the image is distroless
+    # (no shell, no HTTP client); Prometheus scrapes its self-metrics (job otel-collector, `up`).
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
+    volumes:
+      - ./observability/otel/collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "127.0.0.1:4317:4317"     # OTLP gRPC (loopback only; containers use otel-collector:4317)
+      - "127.0.0.1:4318:4318"     # OTLP HTTP (loopback only)
+      - "127.0.0.1:24224:24224"   # forward (loopback only): the Docker daemon's fluentd log driver
+      # 8888 (self-metrics) not published: Prometheus scrapes otel-collector:8888 on sre-net
+    networks: [sre-net]
+    depends_on:
+      loki: { condition: service_started }
+      tempo: { condition: service_started }
+    deploy:
+      resources:
+        limits: { memory: 256M }
+
+  # Container metrics only (observability/otel/collector-docker.yaml): the docker_stats receiver exits the
+  # process when the Docker API is unreachable at start-up, so it is isolated here; `restart: unless-stopped`
+  # brings it back (Docker's restart back-off is capped at 1 min) once docker-socket-proxy answers again.
+  # Same image and hardening as otel-collector, no socket, no published port; Prometheus scrapes :8889
+  # (job "docker") and :8888 (job otel-collector-docker) on sre-net.
+  otel-collector-docker:
+    logging: *logging
+    image: otel/opentelemetry-collector-contrib:0.128.0
+    container_name: otel-collector-docker
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/config.yaml"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
+    volumes:
+      - ./observability/otel/collector-docker.yaml:/etc/otelcol/config.yaml:ro
+    networks: [sre-net, docker-api]
+    depends_on:
+      docker-socket-proxy: { condition: service_healthy }
+    deploy:
+      resources:
+        limits: { memory: 128M }
+
+  # The only container that touches the Docker socket (observability/docker-socket-proxy/proxy.py): GET
+  # list / inspect / one-shot stats / container events only, answers projected without Env, Labels, mounts or
+  # command lines.  Not root: uid 10002 plus the socket's group (DOCKER_SOCKET_GID: 0 on Docker Desktop,
+  # the "docker" group on Linux - `stat -c %g /var/run/docker.sock`).  Reachable only from otel-collector-docker,
+  # on the internal network docker-api (no route out, no published port).
+  docker-socket-proxy:
+    logging: *logging
+    build: { context: ./observability/docker-socket-proxy }
+    image: autonomous-sre/docker-socket-proxy:1.0.0
+    container_name: docker-socket-proxy
+    restart: unless-stopped
+    group_add: ["${DOCKER_SOCKET_GID:-0}"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker-api]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(urllib.request.urlopen('http://127.0.0.1:2375/_proxy/healthz', timeout=3).status != 200)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    deploy:
+      resources:
+        limits: { memory: 64M, pids: 32 }
+
+  prometheus:
+    logging: *logging
+    image: prom/prometheus:v3.4.1
+    container_name: prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=2GB
+      # Kept: Tempo's metrics-generator (service graph, span metrics) remote-writes here.  Only
+      # containers on sre-net can reach it now (the host port is loopback-only).
+      - --web.enable-remote-write-receiver
+      # --web.enable-lifecycle removed: unused, it let any client POST /-/quit or /-/reload.
+      # Reload after a config change: docker compose restart prometheus
+    volumes:
+      - ./observability/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    ports: ["127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"]   # loopback only
+    networks: [sre-net]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits: { memory: 512M }
+
+  postgres-exporter:
+    logging: *logging
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    container_name: postgres-exporter
+    restart: unless-stopped
+    command:
+      - --collector.stat_statements
+      - --collector.long_running_transactions
+      - --collector.stat_activity_autovacuum
+    environment:
+      DATA_SOURCE_NAME: postgresql://sre_readonly:${READONLY_DB_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
+      PG_EXPORTER_EXCLUDE_DATABASES: template0,template1
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [sre-net]
+    deploy:
+      resources:
+        limits: { memory: 64M }
+
+  loki:
+    logging: *logging
+    image: grafana/loki:3.5.1
+    container_name: loki
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    environment:
+      GOMEMLIMIT: 300MiB
+    volumes:
+      - ./observability/loki/loki.yaml:/etc/loki/loki.yaml:ro
+      - loki-data:/loki
+    ports: ["127.0.0.1:${LOKI_PORT:-3100}:3100"]   # loopback only (Loki runs without auth)
+    networks: [sre-net]
+    deploy:
+      resources:
+        limits: { memory: 384M }
+
+  tempo:
+    logging: *logging
+    image: grafana/tempo:2.8.1
+    container_name: tempo
+    restart: unless-stopped
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    environment:
+      GOMEMLIMIT: 560MiB   # keep the Go GC ahead of the cgroup limit
+    volumes:
+      - ./observability/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo-data:/var/tempo
+    ports: ["127.0.0.1:${TEMPO_PORT:-3200}:3200"]   # loopback only
+    networks: [sre-net]
+    depends_on: [prometheus]
+    deploy:
+      resources:
+        limits: { memory: 768M }
+
+  grafana:
+    logging: *logging
+    image: grafana/grafana:12.0.2
+    container_name: grafana
+    restart: unless-stopped
+    # Fail safe: compose refuses to start without GRAFANA_ADMIN_PASSWORD (":?"), and this guard
+    # refuses the well-known defaults before Grafana starts.  NB Grafana applies the password only
+    # when grafana-data is first created; later changes: grafana cli admin reset-admin-password.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        case "$$GF_SECURITY_ADMIN_PASSWORD" in
+          ""|admin|password|changeme|change-me*) echo "refusing to start: set a strong GRAFANA_ADMIN_PASSWORD in .env" >&2; exit 78;;
+        esac
+        exec /run.sh "$$@"
+      - grafana-guard
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_FEATURE_TOGGLES_ENABLE: traceqlEditor,traceToMetrics
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/platform-overview.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports: ["127.0.0.1:${GRAFANA_PORT:-3000}:3000"]   # loopback only (SSH tunnel from another machine)
+    networks: [sre-net]
+    depends_on: [prometheus, loki, tempo]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits: { memory: 384M }
+
+networks:
+  sre-net:
+    name: sre-net
+    driver: bridge
+  # otel-collector-docker <-> docker-socket-proxy only; internal: no gateway, no route to the outside
+  docker-api:
+    name: docker-api
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres-data:
+  redis-data:
+  prometheus-data:
+  loki-data:
+  tempo-data:
+  grafana-data:
+  otel-state:

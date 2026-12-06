@@ -1,0 +1,113 @@
+# Recording rules: pre-computed SLIs used by dashboards today and by the
+# Monitoring / Anomaly agents later.  Alert rules define *what abnormal means*
+# - they are definitions, not incidents (nothing fires on a healthy platform).
+groups:
+  - name: sli-http
+    interval: 15s
+    rules:
+      - record: service:http_requests:rate1m
+        expr: sum by (service) (rate(http_requests_total[1m]))
+      - record: service_route:http_requests:rate1m
+        expr: sum by (service, route, method) (rate(http_requests_total[1m]))
+      - record: service:http_errors:rate1m
+        expr: sum by (service) (rate(http_requests_total{status_code=~"5.."}[1m]))
+      - record: service:http_error_ratio:rate1m
+        expr: |
+          (sum by (service) (rate(http_requests_total{status_code=~"5.."}[1m]))
+            or sum by (service) (rate(http_requests_total[1m])) * 0)
+          / clamp_min(sum by (service) (rate(http_requests_total[1m])), 1e-9)
+      - record: service:http_latency_p50:rate1m
+        expr: histogram_quantile(0.50, sum by (service, le) (rate(http_request_duration_seconds_bucket[1m])))
+      - record: service:http_latency_p95:rate1m
+        expr: histogram_quantile(0.95, sum by (service, le) (rate(http_request_duration_seconds_bucket[1m])))
+      - record: service:http_latency_p99:rate1m
+        expr: histogram_quantile(0.99, sum by (service, le) (rate(http_request_duration_seconds_bucket[1m])))
+      - record: service_target:http_client_latency_p95:rate1m
+        expr: histogram_quantile(0.95, sum by (service, target, le) (rate(http_client_request_duration_seconds_bucket[1m])))
+      - record: service_target:http_client_error_ratio:rate1m
+        expr: |
+          (sum by (service, target) (rate(http_client_requests_total{status_code!~"2..|3..|4.."}[1m]))
+            or sum by (service, target) (rate(http_client_requests_total[1m])) * 0)
+          / clamp_min(sum by (service, target) (rate(http_client_requests_total[1m])), 1e-9)
+
+  - name: sli-database
+    interval: 15s
+    rules:
+      - record: service:db_query_latency_p95:rate1m
+        expr: histogram_quantile(0.95, sum by (service, le) (rate(db_query_duration_seconds_bucket[1m])))
+      - record: service:db_pool_utilization
+        expr: db_pool_connections{state="in_use"} / ignoring(state) clamp_min(db_pool_connections{state="max"}, 1)
+      - record: postgres:connections_utilization
+        expr: sum(pg_stat_activity_count) / max(pg_settings_max_connections)
+
+  - name: sli-business
+    interval: 15s
+    rules:
+      - record: business:orders_per_minute
+        expr: sum(rate(checkouts_total[5m])) * 60
+      - record: business:orders_confirmed_per_minute
+        expr: sum(rate(orders_total{status="CONFIRMED"}[5m])) * 60
+      - record: business:payment_success_ratio:rate5m
+        expr: |
+          sum(rate(payments_total{status="CAPTURED"}[5m]))
+          / clamp_min(sum(rate(payments_total[5m])), 1e-9)
+      - record: business:revenue_per_minute
+        expr: sum(rate(order_value_total[5m])) * 60
+
+  - name: slo-alerts
+    rules:
+      - alert: ServiceDown
+        expr: up{job=~"api-gateway|order-service|payment-service|inventory-service|postgres"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} is down"
+          description: "Prometheus cannot scrape {{ $labels.job }} for more than 1 minute."
+      - alert: ServiceNotReady
+        expr: service_ready == 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }} reports not ready"
+      - alert: HighErrorRate
+        expr: service:http_error_ratio:rate1m > 0.05 and service:http_requests:rate1m > 0.5
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.service }} 5xx ratio above 5%"
+          description: "Error ratio is {{ $value | humanizePercentage }} over the last minute."
+      - alert: HighLatencyP95
+        expr: service:http_latency_p95:rate1m > 1.5 and service:http_requests:rate1m > 0.5
+        for: 3m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }} p95 latency above 1.5s"
+      - alert: DbPoolSaturated
+        expr: service:db_pool_utilization > 0.9
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }} connection pool above 90%"
+      - alert: PostgresConnectionsHigh
+        expr: postgres:connections_utilization > 0.85
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "PostgreSQL connections above 85% of max_connections"
+      - alert: PaymentSuccessRateLow
+        expr: business:payment_success_ratio:rate5m < 0.85 and sum(rate(payments_total[5m])) > 0.05
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Payment success ratio below 85%"
+      - alert: EventConsumerLagging
+        expr: event_consumer_lag > 100
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }} is lagging on {{ $labels.stream }}"
+      - alert: ContainerRestarting
+        expr: increase(container_restarts_total[10m]) > 2
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.container_name }} restarted more than twice in 10 minutes"

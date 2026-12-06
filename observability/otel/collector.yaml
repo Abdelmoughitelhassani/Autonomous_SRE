@@ -1,0 +1,158 @@
+# OpenTelemetry Collector - the single telemetry agent of the platform.
+#
+#   traces : services --OTLP--> collector --OTLP--> Tempo
+#   logs   : docker "fluentd" log driver --forward (127.0.0.1:24224)--> collector --OTLP--> Loki
+#   container metrics: NOT here - collector-docker.yaml (service otel-collector-docker) polls
+#            docker-socket-proxy, so a proxy outage can no longer stop logs and traces (2026-11-28)
+#
+# The collector has NO access to the Docker socket nor to /var/lib/docker (docs/cloud-security.md, R1/R2) and
+# is not on the docker-api network: the Docker daemon pushes each container's stdout/stderr to the
+# fluentforward receiver.  It runs as its image user (10001) without capabilities.
+#
+# Application metrics are NOT routed here: Prometheus scrapes each service's
+# /metrics directly (simplest, and what the future agents query).
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+  # Every compose container logs with the docker "fluentd" driver (x-logging in docker-compose.yml and
+  # agents/compose.yaml); the driver adds the compose service name (label com.docker.compose.service).
+  # Published on 127.0.0.1 only: the Docker daemon connects from the host side.
+  fluentforward:
+    endpoint: 0.0.0.0:24224
+
+processors:
+  memory_limiter:
+    check_interval: 2s
+    limit_mib: 180
+    spike_limit_mib: 40
+  batch:
+    timeout: 2s
+    send_batch_size: 512
+  # Tag everything with the environment so Loki/Tempo carry the same resource labels.
+  resource:
+    attributes:
+      - key: deployment.environment
+        value: local
+        action: upsert
+  # Containers that do not carry a compose service label get a fallback name.
+  resource/logs_fallback:
+    attributes:
+      - key: service.name
+        value: unknown
+        action: insert
+  attributes/logs:
+    actions:
+      - key: stream
+        action: delete
+
+  # Docker forward records -> the record shape the former filelog/json-file pipeline produced (same Loki
+  # labels and structured metadata; checked by docs/cloud-security.md "log pipeline equivalence"):
+  # body = the line + "\n", application JSON lines parsed into attributes, severity from "level", time from
+  # "timestamp", trace context from trace_id/span_id, "version" -> resource service.version.
+  transform/docker_logs:
+    error_mode: ignore
+    log_statements:
+      - statements:
+          - set(log.observed_time, Now())
+          - delete_key(log.attributes, "container_id")
+          - delete_key(log.attributes, "container_name")
+          - delete_key(log.attributes, "source")
+          - delete_key(log.attributes, "fluent.tag")
+          # Identity and line-split flags come from the Docker daemon only, never from the line's content:
+          # the compose service is pinned (or "unknown") and the partial_* flags are moved to the per-record
+          # cache BEFORE the line is merged, and the merge uses "insert", so a JSON key of the line
+          # ("com.docker.compose.service", "partial_last"...) can never replace or forge them.
+          - set(log.attributes["com.docker.compose.service"], "unknown") where log.attributes["com.docker.compose.service"] == nil
+          - set(log.cache["partial_message"], log.attributes["partial_message"]) where log.attributes["partial_message"] != nil
+          - set(log.cache["partial_last"], log.attributes["partial_last"]) where log.attributes["partial_last"] != nil
+          - delete_key(log.attributes, "partial_message")
+          - delete_key(log.attributes, "partial_id")
+          - delete_key(log.attributes, "partial_ordinal")
+          - delete_key(log.attributes, "partial_last")
+          - merge_maps(log.attributes, ParseJSON(log.body), "insert") where IsString(log.body) and IsMatch(log.body, "^\\s*\\{")
+          - set(log.severity_text, log.attributes["level"]) where IsString(log.attributes["level"])
+          - set(log.severity_number, SEVERITY_NUMBER_TRACE) where IsString(log.attributes["level"]) and IsMatch(log.attributes["level"], "(?i)^trace$")
+          - set(log.severity_number, SEVERITY_NUMBER_DEBUG) where IsString(log.attributes["level"]) and IsMatch(log.attributes["level"], "(?i)^debug$")
+          - set(log.severity_number, SEVERITY_NUMBER_INFO) where IsString(log.attributes["level"]) and IsMatch(log.attributes["level"], "(?i)^info$")
+          - set(log.severity_number, SEVERITY_NUMBER_WARN) where IsString(log.attributes["level"]) and IsMatch(log.attributes["level"], "(?i)^warn(ing)?$")
+          - set(log.severity_number, SEVERITY_NUMBER_ERROR) where IsString(log.attributes["level"]) and IsMatch(log.attributes["level"], "(?i)^err(or)?$")
+          - set(log.severity_number, SEVERITY_NUMBER_FATAL) where IsString(log.attributes["level"]) and IsMatch(log.attributes["level"], "(?i)^fatal$")
+          # (like the former stanza default mapping, "critical"/"crit"/"notice" keep severity_text only)
+          - set(log.time, Time(log.attributes["timestamp"], "%Y-%m-%dT%H:%M:%S.%fZ")) where IsString(log.attributes["timestamp"])
+          - delete_key(log.attributes, "timestamp")
+          - set(log.trace_id.string, log.attributes["trace_id"]) where IsString(log.attributes["trace_id"]) and IsMatch(log.attributes["trace_id"], "^[0-9a-f]{32}$")
+          - set(log.span_id.string, log.attributes["span_id"]) where IsString(log.attributes["span_id"]) and IsMatch(log.attributes["span_id"], "^[0-9a-f]{16}$")
+          # json-file kept the line's "\n"; docker splits lines > 16 KiB, only the last part ends the line
+          - set(log.body, Concat([log.body, "\n"], "")) where IsString(log.body) and (log.cache["partial_message"] == nil or log.cache["partial_last"] == "true")
+          # same keys coming from the line's JSON are dropped, as before
+          - delete_key(log.attributes, "partial_message")
+          - delete_key(log.attributes, "partial_id")
+          - delete_key(log.attributes, "partial_ordinal")
+          - delete_key(log.attributes, "partial_last")
+  # fluentforward puts records of several containers in one resource: regroup them by service (and version)
+  # "version" (-> service.version) is the application's own field, i.e. content: it is not an identity.
+  groupbyattrs/docker_logs:
+    keys: [com.docker.compose.service, version]
+  resource/docker_logs:
+    attributes:
+      - key: service.name
+        from_attribute: com.docker.compose.service
+        action: insert
+      - key: com.docker.compose.service
+        action: delete
+      - key: service.version
+        from_attribute: version
+        action: insert
+      - key: version
+        action: delete
+
+exporters:
+  otlp/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+  otlphttp/loki:
+    endpoint: http://loki:3100/otlp
+    tls:
+      insecure: true
+  debug:
+    verbosity: basic
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      level: normal
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [otlp/tempo]
+    logs/docker:
+      receivers: [fluentforward]
+      # attributes/logs: the former single logs pipeline also dropped the applications' own "stream" field
+      processors: [memory_limiter, transform/docker_logs, groupbyattrs/docker_logs, resource/docker_logs,
+                   resource/logs_fallback, resource, attributes/logs, batch]
+      exporters: [otlphttp/loki]
+    logs/otlp:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/logs_fallback, resource, attributes/logs, batch]
+      exporters: [otlphttp/loki]

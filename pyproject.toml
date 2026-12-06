@@ -1,0 +1,14 @@
+[tool.pytest.ini_options]
+pythonpath = ["sandbox/common", "."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = [
+    "integration: requires the running platform (docker compose up)",
+    "smoke: end-to-end verification of the whole platform",
+]
+addopts = "-ra -p no:cacheprovider"
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"

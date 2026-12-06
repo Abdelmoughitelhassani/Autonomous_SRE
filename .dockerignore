@@ -1,0 +1,36 @@
+# Build context of every sandbox image (root context, see sandbox/Dockerfile).
+# Patterns are anchored at the context root: "**/" is needed to match at any depth.
+.git
+.github
+.gitignore
+docs
+data
+README.md
+
+# Secrets: never in an image (.env at any depth, including agents/.env)
+**/.env
+**/.env.*
+**/*.local
+**/*.pem
+**/*.key
+**/id_rsa*
+**/id_ed25519*
+
+# The agents have their own build context (agents/); the sandbox images never need them.
+# Excluding the whole directory also keeps out agents/.env, eval-data/ (captures, window
+# labels, ground truth) and the evaluation scripts.
+agents
+
+# Evaluation data / ground truth, wherever it lives
+**/eval-data
+**/log-captures
+**/window_labels.json
+
+# Python caches
+**/__pycache__
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/*.pyc
+**/.venv
+**/venv

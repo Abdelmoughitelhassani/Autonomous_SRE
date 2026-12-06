@@ -1,0 +1,20 @@
+[project]
+name = "sre-agents"
+version = "0.1.0"
+description = "Autonomous SRE - agent orchestrator (Phase 3): read-only, evidence-backed incident investigation"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "integration: needs the running platform (Prometheus) and, for API tests, the orchestrator container",
+    "live_llm: calls the real LLM provider (opt-in: LLM_LIVE_TESTS=1, billed / rate-limited)",
+]
+addopts = "-ra -p no:cacheprovider"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
